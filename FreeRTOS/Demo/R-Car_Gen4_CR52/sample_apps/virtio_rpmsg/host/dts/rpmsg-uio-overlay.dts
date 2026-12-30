@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MIT
+// cspell:disable
+/*
+ * Copyright (c) 2026 Renesas Electronics Corporation
+ *
+ * Runtime device tree overlay for the R-Car V4H CR52 <-> CA76 OpenAMP window.
+ * Same nodes as r8a779g0-rpmsg-uio.dtsi, for boards whose DTB cannot be
+ * rebuilt from source.
+ *
+ * Verified against r8a779g3-sparrow-hawk.dtb
+ * (compatible = "retronix,sparrow-hawk", "renesas,r8a779g3",
+ * "renesas,r8a779g0"), where both / and /soc are
+ * #address-cells = <2>, #size-cells = <2>.  Those two values are restated in
+ * each fragment below; see the note on cell counts further down.
+ *
+ * Build:
+ *     dtc -@ -I dts -O dtb -o rpmsg-uio.dtbo dts/rpmsg-uio-overlay.dts
+ *
+ * Apply from U-Boot:
+ *     fdt addr ${fdt_addr_r}
+ *     fdt resize 8192
+ *     fdt apply ${fdtovaddr}
+ *
+ * Or merge into a base DTB offline, no U-Boot overlay support needed:
+ *     fdtoverlay -i base.dtb -o merged.dtb rpmsg-uio.dtbo
+ *
+ * See KERNEL_DT.md for the full procedure.
+ *
+ * ---------------------------------------------------------------------------
+ * Why each __overlay__ declares #address-cells / #size-cells
+ *
+ * dtc validates an overlay fragment in isolation: it cannot see the target
+ * node, so it falls back to its defaults, #address-cells = 2 and
+ * #size-cells = 1.  Against those, a 4-cell `reg` looks wrong and dtc emits
+ *     Warning (reg_format): ... property has invalid length (16 bytes)
+ *     Warning (ranges_format): ... #size-cells (2) differs from ...
+ * plus a cascade of "Failed prerequisite 'reg_format'" lines.
+ *
+ * Declaring the real values makes dtc check against the truth.  It does set
+ * those properties on the target nodes, but / and /soc on R-Car Gen4 already
+ * are 2/2, so the write is a no-op in value terms -- and if a board ever
+ * differed, this overlay's `reg` encoding would be wrong anyway, so stating
+ * the assumption here is what makes that visible instead of silent.
+ * ---------------------------------------------------------------------------
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	/*
+	 * Targets "/" and declares reserved-memory itself rather than
+	 * targeting "/reserved-memory" directly, so the overlay also applies
+	 * to a base tree without a reserved-memory node (`fdt apply` fails
+	 * outright when a fragment's target-path is missing).  Overlay merge
+	 * keeps any children the base tree already has.
+	 *
+	 * The window must not overlap any reusable (CMA) pool of the base
+	 * tree.  The R-Car SDK flavour of r8a779g3-sparrow-hawk.dtb has
+	 *   cma@80000000 { reg = <0x0 0x80000000 0x0 0x23000000>; }
+	 * which covers 0x96600000 .. 0x96A00000; with that base, move or
+	 * shrink the CMA pool in a separate overlay.  Do not override it from
+	 * here: on a base without that node the override would create a bare
+	 * 560 MiB static reservation instead.
+	 *
+	 * The CR52 DRAM image at 0x40100000 (0xA00000, lscript_dram.ld) must
+	 * be kept from Linux too: U-Boot rewrites /memory to start at
+	 * 0x40000000, not at the 0x48000000 of the dtb.  It is reserved from
+	 * U-Boot with "fdt rsvmem add 0x40100000 0xa00000"; see README.md,
+	 * "Device tree and kernel".
+	 */
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			#address-cells = <2>;
+			#size-cells = <2>;
+
+			/*
+			 * WORKAROUND -- "range;" below is deliberately NOT the
+			 * spec'd "ranges;".
+			 *
+			 * With a valid "ranges;" the 6.18.6-yocto-standard
+			 * kernel on Sparrow Hawk hangs silently right after
+			 * U-Boot's "Starting kernel ..." as soon as
+			 * /reserved-memory holds any child region (any address,
+			 * with or without no-map); an empty node boots.  Root
+			 * cause not yet found.
+			 *
+			 * Without "ranges" the kernel's __reserved_mem_check_root()
+			 * rejects the node: dmesg shows
+			 *   OF: reserved mem: Reserved memory: unsupported node
+			 *   format, ignoring
+			 * and NOTHING below is reserved.  0x96600000..0x96A00000
+			 * stays ordinary System RAM, inside the 1 GiB default CMA
+			 * pool (CONFIG_CMA_SIZE_MBYTES=1024, 0x80000000..0xC0000000),
+			 * so Linux may hand those pages out while the CR52 writes
+			 * them.  The node is kept only to document the intended
+			 * reservation; restore "ranges;" once the hang is fixed,
+			 * or protect the window meanwhile with U-Boot
+			 *   fdt rsvmem add 0x96600000 0x400000
+			 */
+			reserved-memory {
+				#address-cells = <2>;
+				#size-cells = <2>;
+				range;
+
+				/*
+				 * Whole CR52 <-> CA76 window: ch0, ch1, ch2 and
+				 * the tail of SHARED_CH_RAM_BASE,
+				 * 0x96600000 .. 0x96A00000.
+				 *
+				 * Intended effect, once "ranges;" is restored:
+				 * no-map takes the range out of the kernel
+				 * linear map, so Linux never allocates from
+				 * memory the CR52 is also writing to, and
+				 * /dev/mem can reach it even with
+				 * CONFIG_STRICT_DEVMEM=y.  Not in effect while
+				 * the workaround above is active.
+				 */
+				rpmsg_reserved: rpmsg@96600000 {
+					reg = <0x0 0x96600000 0x0 0x00400000>;
+					no-map;
+				};
+			};
+		};
+	};
+
+	fragment@1 {
+		target-path = "/soc";
+		__overlay__ {
+			#address-cells = <2>;
+			#size-cells = <2>;
+
+			/*
+			 * Channel 0 -> platform device "96600000.rpmsg-shm",
+			 * which is the default name the client passes to
+			 * metal_device_open().  Rename the node and you must
+			 * pass -u.
+			 *
+			 * No "interrupts" property on purpose: this link is
+			 * polled, and uio_pdrv_genirq accepts a device with
+			 * none, reporting UIO_IRQ_NONE.
+			 */
+			rpmsg_shm0: rpmsg-shm@96600000 {
+				compatible = "generic-uio";
+				reg = <0x0 0x96600000 0x0 0x00100000>;
+				status = "okay";
+			};
+
+			/*
+			 * Channels 1 and 2, one 1 MiB slice each.  The client
+			 * does not derive the UIO name from -c, so pass both:
+			 *   -c 1 -u 96700000.rpmsg-shm
+			 *   -c 2 -u 96800000.rpmsg-shm
+			 * and build the CR52 with the matching -DRPMSG_MFIS_CH.
+			 */
+			rpmsg_shm1: rpmsg-shm@96700000 {
+				compatible = "generic-uio";
+				reg = <0x0 0x96700000 0x0 0x00100000>;
+				status = "okay";
+			};
+
+			rpmsg_shm2: rpmsg-shm@96800000 {
+				compatible = "generic-uio";
+				reg = <0x0 0x96800000 0x0 0x00100000>;
+				status = "okay";
+			};
+		};
+	};
+};

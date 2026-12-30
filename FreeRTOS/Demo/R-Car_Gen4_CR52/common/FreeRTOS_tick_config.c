@@ -1,0 +1,37 @@
+/*
+ * Copyright (c) 2019-2020 Renesas Electronics Europe Ltd. All rights reserved.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+/* FreeRTOS includes */
+#include "FreeRTOS.h"
+#include "task.h"
+
+#include "interrupts.h"
+#include "CMSIS_5/irq_ctrl.h"
+#include "drivers/timer/arm_generic_timer.h"
+
+#include "cmsis_rcar.h"
+
+#define COUNT_PER_TICK  (GENERIC_TIMER_CLK / configTICK_RATE_HZ)
+
+void TickInterruptHandler(void) {
+    CNTP_CVAL_WRITE(CNTPCT_READ() + COUNT_PER_TICK);
+    FreeRTOS_Tick_Handler();
+}
+
+void vConfigureTickInterrupt(void)
+{
+    Irq_SetupEntry(R_OS_BSP_GENERIC_ARM_TIMER_IRQNUM, (IrqHandlerFn)TickInterruptHandler, NULL);
+
+    Irq_SetPriority(R_OS_BSP_GENERIC_ARM_TIMER_IRQNUM, IPRIORITY(24));
+
+    /* Set timer expiration from current counter value */
+    CNTP_CVAL_WRITE(CNTPCT_READ() + COUNT_PER_TICK);
+
+    /* Enable the timer and leave its interrupt unmasked. */
+    CNTP_CTL_WRITE(1);
+
+    Irq_Enable(R_OS_BSP_GENERIC_ARM_TIMER_IRQNUM);
+}
